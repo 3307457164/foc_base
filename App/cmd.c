@@ -50,7 +50,16 @@ static void cmd_handle_clear(const Cmd_t *cmd)
 
     /* 故障已清：把控制状态也一起复位，等价于"软重启" */
     g_foc.mode       = FOC_MODE_STOP;
+    g_foc.rpm_target = 0.0f;
 	g_foc.rpm_ramp   = 0.0f;
+    g_foc.id_target  = 0.0f;
+    g_foc.iq_target  = 0.0f;
+    g_foc.vd         = 0.0f;
+    g_foc.vq         = 0.0f;
+    pid_reset(&g_pid_id);
+    pid_reset(&g_pid_iq);
+    pid_reset(&g_pid_speed);
+    pid_reset(&g_pid_pos);
     profile_stop(&g_profile);
     motor_driver_disable();
     printf("ok\r\n");
@@ -68,6 +77,12 @@ static void cmd_handle_stop(const Cmd_t *cmd)
     g_foc.id_target  = 0.0f;
     g_foc.mode       = FOC_MODE_STOP;
 	g_foc.rpm_ramp   = 0.0f;
+    g_foc.vd         = 0.0f;
+    g_foc.vq         = 0.0f;
+    pid_reset(&g_pid_id);
+    pid_reset(&g_pid_iq);
+    pid_reset(&g_pid_speed);
+    pid_reset(&g_pid_pos);
     profile_stop(&g_profile);
     motor_driver_disable();
     printf("ok\r\n");
@@ -107,15 +122,28 @@ static void cmd_handle_rpm(const Cmd_t *cmd)
         printf("error\r\n");
         return;
     }
+    uint8_t start_from_zero = ((g_foc.mode == FOC_MODE_STOP) ||
+                               (fabsf(g_foc.rpm_target) < 0.01f)) ? 1U : 0U;
     g_foc.rpm_target = (float)cmd->rpm;
 
     if (g_foc.mode == FOC_MODE_IF_START){}/* 正在强拖：只更新目标，不打断启动流程 */
     else if (g_use_encoder || (g_foc.mode != FOC_MODE_STOP))
     {
+        if (start_from_zero)
+        {
+            g_foc.id_target = 0.0f;
+            g_foc.iq_target = 0.0f;
+            g_foc.vd = 0.0f;
+            g_foc.vq = 0.0f;
+            pid_reset(&g_pid_id);
+            pid_reset(&g_pid_iq);
+            pid_reset(&g_pid_speed);
+        }
         /* 有感：随时可直接进 SPEED
            无感且已经在转：直接改目标 */
         g_foc.rpm_ramp = g_use_encoder ? encoder_get_speed_rpm(&g_kth7823) : (g_pll.omega_filt * 60.0f / (TWO_PI * MOTOR_POLE_PAIRS));
         g_foc.mode = FOC_MODE_SPEED;
+        g_foc.src = g_use_encoder ? SRC_ENCODER : SRC_EMF_OBS;
         motor_driver_enable();
     }
     else
@@ -159,6 +187,7 @@ static void cmd_handle_pos(const Cmd_t *cmd)
 
 
     g_foc.mode      = FOC_MODE_POSITION;
+    g_foc.src = SRC_ENCODER;    /* 位置控制必须有绝对角度 */
 
     /* 只登记一笔请求，真正 start 交给 2ms 中断去做，免得和它抢结构体 */
     g_profile.start_delta = (float)cmd->pos_deg * TWO_PI / 360.0f;

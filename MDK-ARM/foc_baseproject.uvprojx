@@ -1399,6 +1399,11 @@
               <FileType>1</FileType>
               <FilePath>..\Foc\foc_if_start.c</FilePath>
             </File>
+            <File>
+              <FileName>foc_hfi.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Foc\foc_hfi.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

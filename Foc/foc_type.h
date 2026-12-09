@@ -5,7 +5,7 @@
 #include "board_config.h"
 #include "motor_config.h"
 
-#define USE_ENCODER_DEFAULT   0u   /* 0 = 无感(观测器) ; 1 = 有感(编码器) */
+#define USE_ENCODER_DEFAULT   1u   /* 0 = 无感(观测器) ; 1 = 有感(编码器) */
 
 #define PI           3.141592653589793f
 #define TWO_PI       (2.0f * PI)          // 或者直接写 6.283185307179586f
@@ -18,8 +18,6 @@
 #define ALIGN_VOLT      0.5f     /* 对齐电压(V)，0.5~1V 能吸住即可 */
 #define ALIGN_THETA     0.0f     /* 对齐用的电角度 */
 #define ALIGN_HOLD_MS   800     /* 对齐保持时间(ms) */
-#define OPENLOOP_VOLT   1.0f     /* 开环测试电压(V) */
-#define ENCODER_VOLT    1.0f     /* 编码器同步模式的测试电压(V) */
 #define OPENLOOP_STEP   0.005f   /* 开环每拍电角度增量(rad) */
 
 /* ---------------- 电流环(PI)参数 ---------------- */
@@ -48,7 +46,7 @@
 /* ---------------- PWM 与死区参数 ---------------- */
 #define PWM_FREQ_HZ          20000.0f
 #define PWM_PERIOD_S         (1.0f / PWM_FREQ_HZ)
-#define DEADTIME_COMP_VOLT   (VBUS_NOMINAL * DEADTIME_S / PWM_PERIOD_S)/* 死区等效电压：12V × 0.9us / 50us = 0.216V*/
+#define DEADTIME_COMP_VOLT   (VBUS_NOMINAL * DEADTIME_S / PWM_PERIOD_S)/* 死区等效电压：12V × 0.7us / 50us = 0.168V*/
 #define DEADTIME_CURRENT_FULL  0.3f   /* 补偿满额(±1)对应的参考电流(A) */
 
 /* ---------------- 轨迹规划(梯形曲线)参数 ---------------- */
@@ -60,16 +58,24 @@
 #define SENSORLESS_EMF_MIN         0.35f   /* 运行中 |ê| 低于此值判跌落(约186rpm) */
 #define SENSORLESS_EMF_LOST_TICKS  1000u   /* 连续50ms(20kHz)确认，躲开瞬时扰动 */
 
+/*控制模式*/
 typedef enum
 {
     FOC_MODE_STOP = 0,   /* 不输出电压 */
-    FOC_MODE_OPENLOOP,   /* 开环：角度自增（原来的测试代码） */
-    FOC_MODE_ENCODER,    /* 编码器同步：theta 来自编码器 */
     FOC_MODE_CURRENT,    /* 电流环：vd/vq 由 PI 算出来 */
     FOC_MODE_SPEED,      /* 速度环：外环速度->iq给定，内环电流 */
     FOC_MODE_POSITION,   /* 位置环：最外环，输出 rpm 给定 */
     FOC_MODE_IF_START,   /* I/F 强拖启动：电流闭环 + 角度开环 */
 } FocMode_t;
+
+/*角度来源*/
+typedef enum
+{
+    SRC_FORCED = 0,   /* 开环调试：θ 自己积分 */
+    SRC_ENCODER,      /* 有感：编码器 */
+    SRC_HFI,          /* 高频注入（这一步先占位，不实现） */
+    SRC_EMF_OBS,      /* 反电动势观测器 */
+}AngleSrc_t;
 
 typedef struct 
 {
@@ -96,6 +102,7 @@ typedef struct
     uint16_t ccr_v;
     uint16_t ccr_w;
     
+    AngleSrc_t src;   /* 当前角度源：和 mode 正交，互不影响 */
     FocMode_t mode;   /* 当前控制模式 */
 
     float ialpha;   /* 实测电流 α 分量 */

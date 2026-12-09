@@ -107,12 +107,10 @@ int main(void)
   MX_USART3_UART_Init();
   MX_SPI3_Init();
   /* USER CODE BEGIN 2 */
-  g_use_encoder = 1;   /* 有感：速度/角度用编码器 */
   g_foc.mode = FOC_MODE_STOP;
   g_foc.id_target = 0.0f;    
   g_foc.iq_target = 0.0f;    
   g_foc.rpm_target = 0.0f;    
-  g_foc.pos_target = HALF_PI;    /* 目标位置：从上电位置转 90° 停住 */
   pid_init(&g_pid_id,PID_KP_ID,PID_KI_ID,0,CURRENT_LOOP_TS,PID_OUT_MIN_CURRENT,PID_OUT_MAX_CURRENT);
   pid_init(&g_pid_iq,PID_KP_IQ,PID_KI_IQ,0,CURRENT_LOOP_TS,PID_OUT_MIN_CURRENT,PID_OUT_MAX_CURRENT);
   pid_init(&g_pid_speed,PID_KP_SPEED,PID_KI_SPEED,0,SPEED_LOOP_TS,PID_OUT_MIN_SPEED,PID_OUT_MAX_SPEED);
@@ -120,6 +118,7 @@ int main(void)
   profile_init(&g_profile,PROFILE_VMAX_RPM  * TWO_PI / 60.0f,PROFILE_AMAX_RPM_S * TWO_PI / 60.0f);
 	emf_obs_init(&g_emf_obs);          /* 观测器：清零内部状态 */
   pll_init(&g_pll);
+  hfi_init(&g_hfi); 
   current_sense_init(&g_current,&hadc2);
   fault_init();
   encoder_init(&g_kth7823,&htim3,ENCODER_CPR,MOTOR_POLE_PAIRS);
@@ -144,14 +143,6 @@ int main(void)
   else printf("Align Failed\r\n");
   motor_driver_disable();     /* 撤力+关功率级*/
   HAL_Delay(200);
-  pid_reset(&g_pid_id);
-  pid_reset(&g_pid_iq);
-  pid_reset(&g_pid_speed);    
-  pid_reset(&g_pid_pos);       /* 加：清掉旧的积分，避免上电冲击 */
-  g_foc.rpm_target = 0.0f;
-  g_foc.rpm_ramp   = 0.0f;
-  g_foc.iq_target  = 0.0f;
-  g_foc.id_target  = 0.0f;
   if (fault_is_active())
   {
     g_foc.mode = FOC_MODE_STOP;
@@ -159,10 +150,27 @@ int main(void)
   }
   else
   {
-    g_foc.mode = FOC_MODE_SPEED;
+    g_foc.mode = FOC_MODE_STOP;
+    g_foc.src = g_use_encoder ? SRC_ENCODER : SRC_EMF_OBS;
     printf("Encoder Speed Mode Ready\r\n");
   }
 
+    /* ===== HFI 台架验证入口：验证完把 HFI_BENCH_TEST 改回 0 ===== */
+  #define HFI_BENCH_TEST  1
+
+  #if HFI_BENCH_TEST
+    g_foc.mode       = FOC_MODE_CURRENT;   /* CURRENT 模式：给定由命令层写，mode_step 不碰 */
+    g_foc.src        = SRC_HFI;            /* 角度改由 HFI 提供 */
+    g_foc.id_target  = 0.0f;               /* 注入期必须为 0，否则直流会被低通漏进 err */
+    g_foc.iq_target  = 0.0f;
+    g_foc.rpm_target = 0.0f;
+    g_foc.rpm_ramp   = 0.0f;
+    pid_reset(&g_pid_id);
+    pid_reset(&g_pid_iq);
+    motor_driver_enable();                 /* 对齐后是 disable 的，这里重新开 */
+    printf("HFI test: %.2fV @ %.0fHz, Ld=%.1fuH Lq=%.1fuH\r\n",
+          HFI_VOLT, HFI_FREQ_HZ, MOTOR_LD*1e6f, MOTOR_LQ*1e6f);
+  #endif
   HAL_TIM_Base_Start_IT(&htim6);
 	lcd_show_string(0, 0, "HPW_FOC Running", WHITE, BLACK, FONT_8X16);
   printf("Init Succes\r\n");

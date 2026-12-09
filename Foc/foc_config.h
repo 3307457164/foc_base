@@ -10,6 +10,8 @@
 #include "foc_observer.h"
 #include "foc_pll.h"
 #include "foc_if_start.h"
+#include "foc_hfi.h"
+
 
 
 #include "motor_driver.h"

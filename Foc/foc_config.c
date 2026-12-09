@@ -12,6 +12,155 @@ uint8_t g_use_encoder = USE_ENCODER_DEFAULT;
 
 static uint16_t s_spd_div=0;
 
+/* ---------- 角度源：唯一决定 g_foc.theta 的地方 ---------- */
+static float foc_angle_get(void)
+{
+    switch (g_foc.src)
+    {
+    case SRC_ENCODER: return encoder_get_elec_angle(&g_kth7823);
+
+    case SRC_EMF_OBS: return g_pll.theta;
+
+    case SRC_FORCED:  /* 开环：自己积分，就是原来 OPENLOOP 分支干的事 */
+        g_foc.theta += OPENLOOP_STEP;
+        if (g_foc.theta >= TWO_PI) g_foc.theta -= TWO_PI;
+        return g_foc.theta;
+
+    case SRC_HFI:     return g_hfi.theta;/* 下一步才实现 */
+    default:          return g_foc.theta;
+    }
+}
+
+/* ---------- 给定：唯一按模式分支的地方，只产出 id_target / iq_target ---------- */
+static void foc_mode_step(void)
+{
+    switch (g_foc.mode)
+    {
+        case FOC_MODE_SPEED:
+        case FOC_MODE_POSITION:
+        if (++s_spd_div >= SPEED_LOOP_DIV)
+        {
+            fault_slow_update();
+            s_spd_div = 0;
+
+            if (g_foc.mode == FOC_MODE_POSITION)
+            {
+                float now = profile_get_pos();
+                if (g_profile.start_request)
+                {
+                    g_profile.start_request = 0;
+                    profile_start(&g_profile, now, g_profile.start_delta);
+                }
+                profile_update(&g_profile, SPEED_LOOP_TS);
+
+                g_pid_pos.target   = g_profile.theta_target;
+                g_pid_pos.feedback = now;
+                pid_update(&g_pid_pos);
+
+                g_foc.rpm_ramp = g_profile.omega_target * 60.0f / TWO_PI + g_pid_pos.output;
+            }
+            else
+            {
+                g_foc.rpm_ramp = profile_slew(g_foc.rpm_target, g_foc.rpm_ramp,PROFILE_AMAX_RPM_S, SPEED_LOOP_TS);
+            }
+            g_pid_speed.target   = g_foc.rpm_ramp;
+            g_pid_speed.feedback = g_use_encoder ? encoder_get_speed_rpm(&g_kth7823): (g_pll.omega_filt * 60.0f / (TWO_PI * MOTOR_POLE_PAIRS));
+            pid_update(&g_pid_speed);
+            g_foc.iq_target = g_pid_speed.output;
+        }
+        break;
+    case FOC_MODE_CURRENT:
+        /* 给定由命令层直接写 id_target/iq_target，这里什么都不做 */
+        break;
+    case FOC_MODE_IF_START:
+        /* 给定已经在第 0 步由启动流程写好，这里不能碰 */
+        break;
+    case FOC_MODE_STOP:
+    default:
+        g_foc.id_target = 0.0f;
+        g_foc.iq_target = 0.0f;
+        break;
+    }
+}
+
+/* ---------- 电流环：无条件跑，给定从哪来它不管 ---------- */
+static void foc_current_loop(void)
+{
+    float vd_ff = 0.0f;
+    float vq_ff = 0.0f;
+    float vmax  = (g_current.vbus > VBUS_MIN_RUN) ? (g_current.vbus / SQRT3)
+                                                  : (VBUS_MIN_RUN / SQRT3);
+    float vd_avail = vmax;
+    float vq_avail = vmax;
+
+    if (g_foc.mode == FOC_MODE_STOP)
+    {
+        g_foc.vd = 0.0f;
+        g_foc.vq = 0.0f;
+        return;
+    }
+
+    /* HFI 阶段：绕过整个电流环，vd 直接等于注入量，vq = 0 */
+    if (g_foc.src == SRC_HFI)
+    {
+        g_foc.vd = HFI_VOLT * g_hfi.sin_t;   /* 沿 d̂ 轴脉动，幅值 ±0.2V */
+        g_foc.vq = 0.0f;
+        return;
+    }
+
+    /* 前馈只跟转速和 id/iq 有关，PI 之前就能算；顺便定出 PI 这一拍的额度 */
+    if (g_foc.mode == FOC_MODE_CURRENT || g_foc.mode == FOC_MODE_SPEED || g_foc.mode == FOC_MODE_POSITION)
+    {
+        float omega_m = 0.0f;
+        float omega_e = 0.0f;
+
+        if ((g_foc.mode == FOC_MODE_SPEED) && (!g_use_encoder))
+        {
+            omega_e = g_pll.omega_filt;
+            omega_m = omega_e / (float)MOTOR_POLE_PAIRS;
+        }
+        else
+        {
+            omega_m = encoder_get_mech_speed(&g_kth7823);
+            omega_e = encoder_get_elec_speed(&g_kth7823);
+        }
+
+        vd_ff = -omega_e * MOTOR_LQ * g_foc.iq;
+        vq_ff =  EMF_KE * omega_m + omega_e * MOTOR_LD * g_foc.id;
+
+        vd_avail = vmax - fabsf(vd_ff);   if (vd_avail < 0.0f) vd_avail = 0.0f;
+        vq_avail = vmax - fabsf(vq_ff);   if (vq_avail < 0.0f) vq_avail = 0.0f;
+    }
+
+    g_pid_id.out_max =  vd_avail;
+    g_pid_id.out_min = -vd_avail;
+    g_pid_iq.out_max =  vq_avail;
+    g_pid_iq.out_min = -vq_avail;
+
+    g_pid_id.target   = g_foc.id_target;
+    g_pid_id.feedback = g_foc.id;
+    pid_update(&g_pid_id);
+    g_foc.vd = g_pid_id.output;
+
+    g_pid_iq.target   = g_foc.iq_target;
+    g_pid_iq.feedback = g_foc.iq;
+    pid_update(&g_pid_iq);
+    g_foc.vq = g_pid_iq.output;
+
+    /* 前馈加上去 + 电压圆兜底，保证送进 SVPWM 的矢量一定在圆内 */
+    g_foc.vd += vd_ff;
+    g_foc.vq += vq_ff;
+
+    float mag2 = g_foc.vd * g_foc.vd + g_foc.vq * g_foc.vq;
+    if (mag2 > vmax * vmax)
+    {
+        float k = vmax / sqrtf(mag2);
+        g_foc.vd *= k;
+        g_foc.vq *= k;
+    }
+}
+
+
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == TIM6)//50us
@@ -48,6 +197,9 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
                             + g_emf_obs.e_hat_beta  * g_emf_obs.e_hat_beta);
 
             uint8_t rst = foc_if_start_update(&g_if_start, emf,g_pll.theta, g_pll.locked);
+            g_foc.id_target = g_if_start.id_a;
+            g_foc.iq_target = g_if_start.iq_a;
+
 
             if (rst == IF_START_READY)
             {
@@ -59,187 +211,32 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
                 g_pid_speed.output     = IF_START_SWITCH_IQ;
 
                 g_foc.mode = FOC_MODE_SPEED;
+                g_foc.src = g_use_encoder ? SRC_ENCODER : SRC_EMF_OBS;
             }
             else if (rst == IF_START_FAILED)
             {
                 g_foc.mode = FOC_MODE_STOP;
             }
         }
+
         /* ---------- 第1步：先定这一拍的电角度 ---------- */
-        switch (g_foc.mode)
-        {
-            case FOC_MODE_IF_START:
-                g_foc.theta = g_if_start.theta;
-                break;
-            case FOC_MODE_OPENLOOP:
-                g_foc.theta += OPENLOOP_STEP;
-                if (g_foc.theta >= TWO_PI)
-                {
-                    g_foc.theta -= TWO_PI;
-                }
-                break;
-            case FOC_MODE_ENCODER:
-            case FOC_MODE_CURRENT:
-            case FOC_MODE_POSITION:              
-                g_foc.theta = encoder_get_elec_angle(&g_kth7823);
-                break;
-            case FOC_MODE_SPEED:
-                g_foc.theta = g_use_encoder ? encoder_get_elec_angle(&g_kth7823) : g_pll.theta;
-                break;  
-            case FOC_MODE_STOP:
-            default:
-                break;
-        }
+        /* 这一拍的电角度：启动期由启动流程接管，其余交给角度源 */
+        if (g_foc.mode == FOC_MODE_IF_START) g_foc.theta = g_if_start.theta;
+        else                                 g_foc.theta = foc_angle_get();
+
         /* ---------- 第2步：算这一拍的电流真实反馈 id/iq ---------- */
         clarke(&g_foc,g_current.iu,g_current.iv,g_current.iw);//三相变为ialpha ibeta
         park(&g_foc);//变为id iq
 
-        /* ---------- 第2.5步：先算前馈，再算 PI 各自还剩多少额度 ----------
-           前馈只跟转速和 id/iq 有关、跟 PI 无关，所以在 PI 之前就能算出来。
-           先算它有两个用处：
-             a) 定出 PI 这一拍的额度（这就是原来写死 6.5V 那个数的正确版本）
-             b) 后面加在 PI 输出上
-        */
-        float vd_ff = 0.0f;
-        float vq_ff = 0.0f;
-        float vmax  = (g_current.vbus > VBUS_MIN_RUN) ? (g_current.vbus / SQRT3)
-                                                      : (VBUS_MIN_RUN / SQRT3);
-        float vd_avail = vmax;
-        float vq_avail = vmax;
+        if (g_foc.src == SRC_HFI) hfi_update(&g_hfi, g_foc.iq);
 
-        if (g_foc.mode == FOC_MODE_CURRENT || g_foc.mode == FOC_MODE_SPEED   || g_foc.mode == FOC_MODE_POSITION)
-        {
-            float omega_m = 0.0f;
-            float omega_e = 0.0f;
-            if ((g_foc.mode == FOC_MODE_SPEED) && (!g_use_encoder))
-            {
-                /* 无感：转速来自观测器 */
-                omega_e = g_pll.omega_filt;
-                omega_m = omega_e / (float)MOTOR_POLE_PAIRS;
-            }
-            else
-            {
-                /* 有感 / CURRENT / POSITION：仍然用编码器 */
-                omega_m = encoder_get_mech_speed(&g_kth7823);
-                omega_e = encoder_get_elec_speed(&g_kth7823);
-            }
+        /* ---------- 第3步：给定（唯一按模式分支的地方） ---------- */
+        foc_mode_step();
 
-            /* 反电动势前馈 + d/q 交叉耦合补偿 */
-            vd_ff = -omega_e * MOTOR_LQ * g_foc.iq;
-            vq_ff =  EMF_KE * omega_m + omega_e * MOTOR_LD * g_foc.id;
+        /* ---------- 第4步：电流环（无条件） ---------- */
+        foc_current_loop();
 
-            /* 每一轴的额度 = 圆半径 − 前馈在这一轴上已经占掉的。
-               前馈先花掉一块，剩下的才是 PI 的 —— 这就是那个死数 6.5 的位置 */
-            vd_avail = vmax - fabsf(vd_ff);
-            vq_avail = vmax - fabsf(vq_ff);
-            if (vd_avail < 0.0f) vd_avail = 0.0f;
-            if (vq_avail < 0.0f) vq_avail = 0.0f;
-        }
-
-        /* 把真实额度交给电流环 PI：抗积分饱和从此按真数收 */
-        g_pid_id.out_max =  vd_avail;
-        g_pid_id.out_min = -vd_avail;
-        g_pid_iq.out_max =  vq_avail;
-        g_pid_iq.out_min = -vq_avail;
-
-         /* ---------- 第3步：根据实际idiq进行pid修正决定这一拍输出多少 vd/vq ---------- */
-        switch (g_foc.mode)
-        {
-            case FOC_MODE_OPENLOOP:
-                g_foc.vd = 0.0f;
-                g_foc.vq = OPENLOOP_VOLT;
-                break;
-
-            case FOC_MODE_ENCODER:
-                g_foc.vd    = 0.0f;
-                g_foc.vq    = ENCODER_VOLT;
-                break;
-            case FOC_MODE_IF_START:
-                g_foc.id_target = g_if_start.id_a;
-                g_foc.iq_target = g_if_start.iq_a;
-            case FOC_MODE_CURRENT:
-                g_pid_id.target = g_foc.id_target;//把foc运行实际期望的目标给idpid目标值   
-                g_pid_id.feedback = g_foc.id;
-                pid_update(&g_pid_id);
-                g_foc.vd = g_pid_id.output;
-
-                g_pid_iq.target   = g_foc.iq_target;
-                g_pid_iq.feedback = g_foc.iq;
-                pid_update(&g_pid_iq);
-                g_foc.vq = g_pid_iq.output;
-                break;
-
-            case FOC_MODE_SPEED:
-            case FOC_MODE_POSITION:
-                if (++s_spd_div >= SPEED_LOOP_DIV)
-                {
-                    /*慢速故障检测*/
-                    fault_slow_update();
-                    s_spd_div = 0;
-                    /* 第 1 层：位置环（只有 POSITION 模式才跑） */
-                    if (g_foc.mode == FOC_MODE_POSITION)
-                    {
-                        float now = profile_get_pos();   /* 未折叠的连续机械位置 */
-                        /* 1) 有人登记了新目标，先受理（主循环和中断在这里交接） */
-                        if (g_profile.start_request)
-                        {
-                            g_profile.start_request = 0;
-                            profile_start(&g_profile, now, g_profile.start_delta);
-                        }
-
-                        /* 2) 轨迹发生器往前推 2ms，吐出"这一拍该在哪、该多快" */
-                        profile_update(&g_profile, SPEED_LOOP_TS);
-                        /* 3) 位置环降级成"残差修正器"：只修规划没料到的落后量。
-                              第 0 拍 theta_target 就等于 now，误差为 0，
-                              不会像以前那样一上来就甩一个满额转速出去 */
-                        g_pid_pos.target   = g_profile.theta_target;
-                        g_pid_pos.feedback = now;
-                        pid_update(&g_pid_pos);
-                        /* 4) 速度环目标 = 规划速度 + 残差修正 */
-                        g_foc.rpm_ramp = g_profile.omega_target * 60.0f / TWO_PI + g_pid_pos.output;
-                    }
-                    else   /* SPEED：没有距离，只做"每拍最多涨/降多少"的斜坡 */
-                    {
-                        g_foc.rpm_ramp = profile_slew(g_foc.rpm_target,g_foc.rpm_ramp,PROFILE_AMAX_RPM_S,SPEED_LOOP_TS);
-                    }
-                /* ---------- 速度环：慢，每 2ms 跑一次 ---------- */
-                    g_pid_speed.target   = g_foc.rpm_ramp;
-                    g_pid_speed.feedback = g_use_encoder ? encoder_get_speed_rpm(&g_kth7823) : (g_pll.omega_filt * 60.0f / (TWO_PI * MOTOR_POLE_PAIRS));
-                    pid_update(&g_pid_speed);
-                    g_foc.iq_target = g_pid_speed.output;
-                }
-                /* ---------- 电流环：快，每 50µs 跑一次，和 CURRENT 模式一模一样 ---------- */
-                g_pid_id.target   = g_foc.id_target;
-                g_pid_id.feedback = g_foc.id;
-                pid_update(&g_pid_id);
-                g_foc.vd = g_pid_id.output;
-
-                g_pid_iq.target   = g_foc.iq_target;
-                g_pid_iq.feedback = g_foc.iq;
-                pid_update(&g_pid_iq);
-                g_foc.vq = g_pid_iq.output;
-                break;
-
-            case FOC_MODE_STOP:
-            default:
-                g_foc.vd = 0.0f;
-                g_foc.vq = 0.0f;
-                break;
-        }
-        /* ---------- 第3.5步：把前馈加上去 ---------- */
-        g_foc.vd += vd_ff;
-        g_foc.vq += vq_ff;
-        /* ---------- 第3.6步：电压圆兜底限幅 ----------
-           两轴各自都没超自己的额度，但合成后仍可能越圆（最坏差 √2 倍）。
-           这里超了就按比例缩短、方向不变，保证送进 SVPWM 的电压矢量
-           一定落在 6.93V 圆内 —— 不会再出现"duty 被悄悄压到 0~1"。 */
-        float mag2 = g_foc.vd * g_foc.vd + g_foc.vq * g_foc.vq;
-        if (mag2 > vmax * vmax)
-        {
-            float k = vmax / sqrtf(mag2);
-            g_foc.vd *= k;
-            g_foc.vq *= k;
-        }
+        /* ---------- 第5步：输出三相占空比   ---------- */
         inv_park(&g_foc);//反park -> vd vq转换为vα vβ
         inv_clarke(&g_foc);//反clarke -> vα vβ转换为vu vv vw
 		emf_obs_update(&g_emf_obs, g_foc.valpha, g_foc.vbeta, g_foc.ialpha, g_foc.ibeta);
@@ -250,6 +247,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
         }
         svpwm_calc(&g_foc);//svpwm 为vu vv vw加入偏移
         motor_drive_pwm_update(&g_foc);
+
     }
 }
 
